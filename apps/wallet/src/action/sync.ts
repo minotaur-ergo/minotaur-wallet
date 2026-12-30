@@ -167,9 +167,17 @@ const verifyAddress = async (addressId: number) => {
   }
 };
 
-const syncWallet = async (wallet: StateWallet) => {
-  const network = getChain(wallet.networkType).getNetwork();
-  const height = await network.getHeight();
+const syncPass = async (
+  wallet: StateWallet,
+  network: AbstractNetwork,
+  isSecondSource: boolean,
+): Promise<unknown> => {
+  let height: number;
+  try {
+    height = await network.getHeight();
+  } catch (error) {
+    return error;
+  }
   const addresses = await AddressDbAction.getInstance().getWalletAddresses(
     wallet.id,
   );
@@ -177,18 +185,12 @@ const syncWallet = async (wallet: StateWallet) => {
     `[sync] wallet id=${wallet.id} addresses:`,
     addresses.map((item) => `${item.id}:${item.address}`),
   );
-  try {
-    await Promise.all(
-      addresses.map(async (address) => {
-        await syncInfo(network, address);
-      }),
-    );
-  } catch (e) {
-    console.log(e);
-  }
+  let passError: unknown;
   await Promise.all(
     addresses.map(async (address) => {
+      if (height < address.process_height) return;
       try {
+        await syncInfo(network, address);
         const syncResult = await network.syncBoxes(
           address.address,
           address.process_height,
@@ -201,7 +203,10 @@ const syncWallet = async (wallet: StateWallet) => {
           (boxId, details) =>
             BoxDbAction.getInstance().spendBox(boxId, details),
         );
-        if (syncResult) {
+        if (!syncResult) {
+          passError ??= new Error('Box sync failed');
+        }
+        if (syncResult && !isSecondSource) {
           const verifyHeight = await network.getHeight();
           const dbAddresses =
             await AddressDbAction.getInstance().getAddressById(address.id);
@@ -213,11 +218,34 @@ const syncWallet = async (wallet: StateWallet) => {
           }
         }
       } catch (e) {
+        passError ??= e;
         console.log(e);
       }
     }),
   );
-  await syncAssets(network, wallet.networkType, height);
+  if (passError !== undefined) return passError;
+  try {
+    await syncAssets(network, wallet.networkType, height);
+  } catch (error) {
+    return error;
+  }
+};
+
+const syncWallet = async (wallet: StateWallet) => {
+  const chain = getChain(wallet.networkType);
+  const first = await chain.getNetworkForPass();
+  const failure = await syncPass(wallet, first.network, first.isSecondSource);
+  if (failure === undefined) return;
+  chain.reportPassFailure(first.network, failure);
+  const second = await chain.getNetworkForPass();
+  if (second.network === first.network) return;
+  const retryFailure = await syncPass(
+    wallet,
+    second.network,
+    second.isSecondSource,
+  );
+  if (retryFailure !== undefined)
+    chain.reportPassFailure(second.network, retryFailure);
 };
 
 export { syncWallet, storeAssetDetails };

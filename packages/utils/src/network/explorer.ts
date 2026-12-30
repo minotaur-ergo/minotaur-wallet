@@ -11,25 +11,29 @@ import JSONBigInt from 'json-bigint';
 import { JsonBI } from '../json';
 import { BaseNetwork } from './baseNetwork';
 import { processTransactionInput, processTransactionOutput } from './process';
+import { limitClient } from './requestLimit';
+import { validAmount, validHeight, validPage } from './response';
 
 class ErgoExplorerNetwork extends BaseNetwork {
   private readonly client;
   private static MAX_ALLOWED_TX_PER_PAGE = 100;
 
-  constructor(url: string) {
+  constructor(url: string, requestLimit?: number) {
     super();
-    this.client = ergoExplorerClientFactory(url);
+    this.client = limitClient(ergoExplorerClientFactory(url), requestLimit);
   }
 
   getHeight = async (): Promise<number> => {
     const info = await this.client.v1.getApiV1Info();
-    return info.height;
+    return validHeight(info?.height);
   };
 
   getAddressTransactionCount = async (address: string): Promise<number> => {
-    const data = await this.client.v1.getApiV1AddressesP1Transactions(address, {
-      limit: 1,
-    });
+    const data = validPage(
+      await this.client.v1.getApiV1AddressesP1Transactions(address, {
+        limit: 1,
+      }),
+    );
     return data.total;
   };
 
@@ -37,7 +41,8 @@ class ErgoExplorerNetwork extends BaseNetwork {
     const headers = (
       await this.client.v1.getApiV1BlocksHeaders({ offset: 0, limit: count })
     ).items;
-    if (!headers) throw new Error('Not found headers');
+    if (!Array.isArray(headers) || headers.length === 0)
+      throw new Error('Not found headers');
     return headers.map((item) => ({
       ...item,
       powSolutions: { ...item.powSolutions, d: parseInt(item.powSolutions.d) },
@@ -48,17 +53,25 @@ class ErgoExplorerNetwork extends BaseNetwork {
     const res = await this.client.v1.postApiV1MempoolTransactionsSubmit(
       tx.to_json() as never,
     );
+    if (res?.id !== tx.id().to_str())
+      throw new Error('Unexpected sendTx response');
     return { txId: res.id };
   };
 
   getAddressInfo = async (address: string): Promise<BalanceInfo> => {
     const res =
       await this.client.v1.getApiV1AddressesP1BalanceConfirmed(address);
+    if (!res || typeof res !== 'object')
+      throw new Error('Invalid network balance');
+    const tokens = res.tokens ?? [];
+    if (!Array.isArray(tokens)) throw new Error('Invalid network balance');
     return {
-      nanoErgs: res.nanoErgs,
-      tokens: res.tokens
-        ? res.tokens.map((item) => ({ id: item.tokenId, amount: item.amount }))
-        : [],
+      nanoErgs: validAmount(res.nanoErgs),
+      tokens: tokens.map((item) => {
+        if (!item || typeof item.tokenId !== 'string')
+          throw new Error('Invalid network balance');
+        return { id: item.tokenId, amount: validAmount(item.amount) };
+      }),
     };
   };
 
@@ -100,14 +113,13 @@ class ErgoExplorerNetwork extends BaseNetwork {
         toHeight = height;
       };
       while (addressHeight < height) {
-        let chunk = await this.client.v1.getApiV1AddressesP1Transactions(
-          address,
-          {
+        let chunk = validPage(
+          await this.client.v1.getApiV1AddressesP1Transactions(address, {
             limit: 1,
             offset: 0,
             fromHeight: addressHeight,
             toHeight: toHeight,
-          },
+          }),
         );
         if (chunk.total > ErgoExplorerNetwork.MAX_ALLOWED_TX_PER_PAGE) {
           if (toHeight > addressHeight + 1) {
@@ -133,14 +145,13 @@ class ErgoExplorerNetwork extends BaseNetwork {
           }
         } else {
           if (chunk.total > 1) {
-            chunk = await this.client.v1.getApiV1AddressesP1Transactions(
-              address,
-              {
+            chunk = validPage(
+              await this.client.v1.getApiV1AddressesP1Transactions(address, {
                 limit: ErgoExplorerNetwork.MAX_ALLOWED_TX_PER_PAGE,
                 offset: 0,
                 fromHeight: addressHeight,
                 toHeight: toHeight,
-              },
+              }),
             );
           }
           for (const tx of chunk.items ?? []) {
