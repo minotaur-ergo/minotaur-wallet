@@ -11,11 +11,12 @@ import ErgoNodeNetwork from './node';
 
 abstract class BaseChain implements ChainTypeInterface {
   protected network: AbstractNetwork | undefined;
+  private url: string | undefined;
   abstract readonly label: string;
   abstract readonly prefix: NetworkPrefix;
 
   setUrl = (url: string, networkType: NETWORK_BACKEND) => {
-    if (this.network) {
+    if (this.network && this.url === url) {
       if (
         this.network instanceof ErgoExplorerNetwork &&
         networkType === NETWORK_BACKEND.EXPLORER
@@ -29,6 +30,7 @@ abstract class BaseChain implements ChainTypeInterface {
         return;
       }
     }
+    this.url = url;
     this.network =
       networkType === NETWORK_BACKEND.NODE
         ? new ErgoNodeNetwork(url)
