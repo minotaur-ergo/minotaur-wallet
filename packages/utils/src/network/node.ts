@@ -11,44 +11,51 @@ import JSONBigInt from 'json-bigint';
 import { JsonBI } from '../json';
 import { BaseNetwork } from './baseNetwork';
 import { processTransactionInput, processTransactionOutput } from './process';
+import { limitClient } from './requestLimit';
+import { validAmount, validHeight, validPage } from './response';
 
 class ErgoNodeNetwork extends BaseNetwork {
   private readonly client;
   private static MAX_ALLOWED_TX_PER_PAGE = 100;
 
-  constructor(url: string) {
+  constructor(url: string, requestLimit?: number) {
     super();
-    this.client = ergoNodeClientFactory(url);
+    this.client = limitClient(ergoNodeClientFactory(url), requestLimit);
   }
 
   getHeight = async (): Promise<number> => {
-    return this.client.getNodeInfo().then((res) => res.fullHeight ?? 0);
+    return validHeight((await this.client.getNodeInfo())?.fullHeight);
   };
 
   getAddressTransactionCount = async (address: string): Promise<number> => {
-    const date = await this.getAddressTransactions(address, 1, 0);
-    return date.total ?? 0;
+    return (await this.getAddressTransactions(address, 1, 0)).total!;
   };
 
-  getLastHeaders = (count: number) => {
-    return this.client.getLastHeaders(count);
+  getLastHeaders = async (count: number) => {
+    const headers = await this.client.getLastHeaders(count);
+    if (!Array.isArray(headers) || headers.length === 0)
+      throw new Error('Not found headers');
+    return headers;
   };
 
   sendTx = async (tx: wasm.Transaction): Promise<{ txId: string }> => {
     const txHex = Buffer.from(tx.sigma_serialize_bytes()).toString('hex');
     const res = await this.client.sendTransactionAsBytes(txHex);
+    if (res !== tx.id().to_str()) throw new Error('Unexpected sendTx response');
     return { txId: res };
   };
 
   getAddressInfo = async (address: string): Promise<BalanceInfo> => {
-    const res = (await this.client.getAddressBalanceTotal(address)).confirmed;
-    if (!res) return { nanoErgs: 0n, tokens: [] };
+    const res = (await this.client.getAddressBalanceTotal(address))?.confirmed;
+    if (!res || !Array.isArray(res.tokens))
+      throw new Error('Invalid network balance');
     return {
-      nanoErgs: BigInt(res.nanoErgs),
-      tokens: res.tokens.map((item) => ({
-        id: item.tokenId!,
-        amount: item.amount!,
-      })),
+      nanoErgs: validAmount(res.nanoErgs),
+      tokens: res.tokens.map((item) => {
+        if (!item || typeof item.tokenId !== 'string')
+          throw new Error('Invalid network balance');
+        return { id: item.tokenId, amount: validAmount(item.amount) };
+      }),
     };
   };
 
@@ -79,7 +86,9 @@ class ErgoNodeNetwork extends BaseNetwork {
     limit: number,
     offset: number,
   ) => {
-    return await this.client.getTxsByAddress(address, { offset, limit });
+    return validPage(
+      await this.client.getTxsByAddress(address, { offset, limit }),
+    );
   };
 
   syncBoxes = async (
